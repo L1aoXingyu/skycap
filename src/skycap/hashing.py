@@ -25,6 +25,8 @@ from typing import Any
 import numpy as np
 import orjson
 
+from skycap import env_vars
+
 #: Request fields that shape the distribution a model node was sampled from.
 #: Two identical outputs under different values are different samples.
 SAMPLING_IDENTITY_KEYS = ("temperature", "top_p", "top_k", "min_p")
@@ -41,6 +43,21 @@ def digest(value: Any) -> str:
 def canonical_message(message: Mapping[str, Any]) -> dict[str, Any]:
     """The message with empty top-level values dropped."""
     return {key: value for key, value in message.items() if value not in (None, [], {})}
+
+
+def _match_call(call: Any) -> Any:
+    """Compare JSON objects by value when a client re-serializes tool arguments."""
+    fn = call.get("function") if isinstance(call, Mapping) else None
+    args = fn.get("arguments") if isinstance(fn, Mapping) else None
+    if not isinstance(args, str):
+        return call
+    try:
+        parsed = orjson.loads(args)
+    except orjson.JSONDecodeError:
+        return call
+    if not isinstance(parsed, dict):
+        return call
+    return {**call, "function": {**fn, "arguments": parsed}}
 
 
 def tools_hash(tools: Sequence[Mapping[str, Any]] | None) -> str:
@@ -78,7 +95,20 @@ class MatchKey:
 
     def fields(self, message: Mapping[str, Any]) -> dict[str, Any]:
         """The fields of ``message`` that count, with empty values dropped."""
-        return canonical_message(rendered_fields(message) if self.rendered_only else message)
+        fields = canonical_message(rendered_fields(message) if self.rendered_only else message)
+        # Clients may rename reasoning or omit whitespace-only thoughts on replay.
+        if not self.rendered_only and fields.get("role") == "assistant":
+            thought = fields.get("reasoning_content", fields.get("reasoning"))
+            # Leave conflicting aliases untouched.
+            if isinstance(thought, str) and fields.get("reasoning", thought) == thought:
+                fields.pop("reasoning", None)
+                if thought.strip():
+                    fields["reasoning_content"] = thought
+                else:
+                    fields.pop("reasoning_content", None)
+        if not self.rendered_only and env_vars.SKYCAP_MATCH_JSON_ARGUMENTS and isinstance(fields.get("tool_calls"), list):
+            fields["tool_calls"] = [_match_call(call) for call in fields["tool_calls"]]
+        return fields
 
     def __call__(self, message: Mapping[str, Any]) -> str:
         return digest([digest(self.fields(message)), self.tools, self.model or ""])

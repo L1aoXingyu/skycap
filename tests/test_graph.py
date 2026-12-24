@@ -256,6 +256,24 @@ def test_absent_null_and_empty_are_the_same_message() -> None:
     assert turn.matched == 2
 
 
+@pytest.mark.parametrize(
+    "enabled, replay, matched",
+    [(False, '{"x":1,"y":2}', 1), (True, '{"y":2,"x":1}', 2), (True, '{"x":2,"y":2}', 1), (True, '{"x":', 1)],
+)
+def test_json_tool_argument_matching(monkeypatch, enabled, replay, matched):
+    monkeypatch.setattr("skycap.env_vars.SKYCAP_MATCH_JSON_ARGUMENTS", enabled)
+
+    def reply(args):
+        return assistant("", tool_calls=[{"id": "1", "function": {"name": "search", "arguments": args}}])
+
+    h = Harness()
+    original = '{"x": 1, "y": 2}'
+    h.call([user("q")], reply(original))
+    turn = h.call([user("q"), reply(replay), user("next")], assistant("done"))
+    assert turn.matched == matched
+    assert h.graph.nodes[1].message == reply(original)
+
+
 def test_text_mode_keeps_provider_specific_fields_in_message_identity() -> None:
     h = Harness()
     h.call([user("q")], assistant("a"))
