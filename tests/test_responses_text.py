@@ -285,3 +285,51 @@ async def test_a_stream_with_bare_cr_or_crlf_lines_is_relayed_without_waiting_fo
 
     assert status == 200 and body == stack.upstream.sent
     assert [call["finish_reason"] for call in calls(document)] == ["length"]
+
+
+async def test_responses_text_mode_matches_compact_function_call_and_keeps_custom_input_opaque() -> None:
+    async with responses_stack() as stack:
+        stack.upstream.output = [
+            {
+                "type": "function_call",
+                "id": "fc_up",
+                "call_id": "c1",
+                "name": "search",
+                "arguments": '{"x": 1, "y": 2}',
+            }
+        ]
+        created = await stack.create()
+        history: list[dict] = [{"role": "user", "content": "q"}]
+        await stack.call(created, {"model": "policy", "input": history})
+
+        # Replay function_call with compact JSON arguments -> stays on the same path.
+        stack.upstream.output = [
+            {
+                "type": "custom_tool_call",
+                "id": "ct_up",
+                "call_id": "c2",
+                "name": "apply_patch",
+                "input": "line1   line2",
+            }
+        ]
+        history_compact = [
+            {"role": "user", "content": "q"},
+            {"type": "function_call", "call_id": "c1", "name": "search", "arguments": '{"x":1,"y":2}'},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        ]
+        await stack.call(created, {"model": "policy", "input": history_compact})
+
+        # Replay custom_tool_call with altered whitespace inside opaque `input` -> MUST fork.
+        stack.upstream.output = [said("done")]
+        history_custom_edited = [
+            *history_compact,
+            {"type": "custom_tool_call", "call_id": "c2", "name": "apply_patch", "input": "line1 line2"},
+            {"type": "custom_tool_call_output", "call_id": "c2", "output": "patched"},
+        ]
+        await stack.call(created, {"model": "policy", "input": history_custom_edited})
+        graph = stack.server.trajectories[created["id"]].graph
+
+    assert len(graph.paths()) == 2
+    assert graph.nodes[1].message["tool_calls"][0]["function"]["arguments"] == '{"x": 1, "y": 2}'
+    assert graph.nodes[2].parent == 1  # compact function_call matched node 1 without forking
+    assert graph.branch_points() == [2]  # altered custom_tool_call input forked under node 2

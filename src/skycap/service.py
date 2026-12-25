@@ -49,6 +49,7 @@ def build_backend(
     *,
     mode: str = "text",
     api_key: str | None = None,
+    match_json_arguments: bool | None = None,
     tokenizer: str | None = None,
     renderer: TokenRenderer | None = None,
     renderer_pool_size: int = 8,
@@ -69,7 +70,7 @@ def build_backend(
     engine's ``mm_processor_kwargs`` (``RenderersRenderer``). ``engine`` is the engine's wire, vLLM's by default.
     """
     if mode == "text":
-        return TextBackend(upstream_url, api_key=api_key)
+        return TextBackend(upstream_url, api_key=api_key, match_json_arguments=match_json_arguments)
     if mode != "tokens":
         raise ValueError(f"mode must be 'text' or 'tokens', not {mode!r}")
     if (tokenizer is None) == (renderer is None):
@@ -124,6 +125,7 @@ class CaptureService:
         *,
         mode: str = "text",
         api_key: str | None = None,
+        match_json_arguments: bool | None = None,
         tokenizer: str | None = None,
         renderer: TokenRenderer | None = None,
         renderer_pool_size: int = 8,
@@ -152,6 +154,7 @@ class CaptureService:
             upstream_url,
             mode=mode,
             api_key=api_key,
+            match_json_arguments=match_json_arguments,
             tokenizer=tokenizer,
             renderer=renderer,
             renderer_pool_size=renderer_pool_size,

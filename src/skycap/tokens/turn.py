@@ -32,7 +32,7 @@ two images of one size have the same placeholder tokens.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -59,12 +59,17 @@ class Plan:
     scaffold: list[int]
     bridged: bool
     #: One match hash per request message: a matched message's is its node's, which differs from
-    #: the request's own for a message matched in another spelling, so committing it finds that node.
+    #: the request's own for a message matched in another spelling, so committing it can reuse that node.
     matches: list[str]
     #: Every multimodal item in ``prompt_ids``, with offsets into it: what the engine is sent.
     media: list[Media]
     #: Per chunk, its items, with offsets relative to the chunk.
     chunk_media: list[list[Media]]
+    #: Raw match hash of each request message (``key(message)``). New client nodes always use this
+    #: so ``key(node.message) == node.match_hash`` holds on every node.
+    raw_matches: list[str] = field(default_factory=list)
+    #: Aliases discovered while planning: ``(depth, parent, match_hash, node_id)``. Published on commit.
+    aliases: tuple[tuple[int, int | None, str, int], ...] = ()
 
 
 def routes_from(graph: MessageGraph, planned: Plan) -> int:
@@ -93,18 +98,18 @@ def plan(
     """Where a request attaches to the graph, the prompt tokens it sends, and its new nodes' tokens.
 
     ``key`` is the call's ``MatchKey.tokens``. The steps are in the module
-    docstring. Planning changes the graph only by recording aliases for
-    messages matched in another spelling.
+    docstring. Planning does not mutate the graph; any aliases discovered for
+    respelled messages are carried on the plan and published when it commits.
     """
     if not messages:
         raise TokenError("a request needs at least one message")
     matches = [key(message) for message in messages]
-    matched, rendered = _match(graph, renderer, messages, tools, matches, key)
+    matched, rendered, aliases = _match(graph, renderer, messages, tools, matches, key)
     # A matched message takes its node's hash, which differs from the request's for a respelling.
     resolved = list(matches)
     for depth, node_id in enumerate(matched):
         resolved[depth] = graph.nodes[node_id].match_hash
-    bridged = _bridge(graph, renderer, messages, tools, matched, resolved)
+    bridged = _bridge(graph, renderer, messages, tools, matched, resolved, matches, aliases)
     if bridged is not None:
         return bridged
     if rendered is None:
@@ -133,6 +138,8 @@ def plan(
         matches=resolved,
         media=list(rendered.media),
         chunk_media=chunk_media,
+        raw_matches=matches,
+        aliases=tuple(aliases),
     )
 
 
@@ -143,18 +150,18 @@ def _match(
     tools: Sequence[Mapping[str, Any]] | None,
     matches: Sequence[str],
     key: hashing.MatchKey,
-) -> tuple[list[int], Rendered | None]:
-    """The longest prefix of ``messages`` in the graph, and the full render if one was needed.
+) -> tuple[list[int], Rendered | None, list[tuple[int, int | None, str, int]]]:
+    """The longest prefix of ``messages`` in the graph, the full render if needed, and new aliases.
 
     The walk down the graph by match hash stops at the first message with no
     node under its parent. That message may still be a stored message spelled
-    differently, e.g. ``content: ""`` against no ``content``. Whether two
-    spellings are the same message depends on the chat template, so the renderer
-    decides: a child of the parent whose rendered fields agree once empty
-    strings are dropped is swapped into the request, and if the request renders
-    to the same tokens either way, the message is that node. Its hash is
-    recorded as an alias, so later requests sending this spelling match by hash,
-    and the walk continues from that node.
+    differently, e.g. ``content: ""`` against no ``content``, re-serialized JSON
+    tool arguments, or an aliased reasoning field. Whether two spellings are the
+    same message depends on the chat template, so the renderer decides: an
+    unshadowed child whose loose comparison digest agrees is swapped into the
+    request, and if the request renders to the same tokens and media either way,
+    the message matches that node. The alias is carried on the plan and cached
+    once the turn commits, so later requests match by hash without rendering.
 
     Cost, for ``n`` messages: hash lookups are ``O(n)``, since the walk never
     restarts. Renders happen only for a message whose hash misses and that has
@@ -163,6 +170,8 @@ def _match(
     that its alias matches by hash.
     """
     rendered: Rendered | None = None
+    rendered_media: list[tuple[str, int, int, str]] | None = None
+    aliases: list[tuple[int, int | None, str, int]] = []
     matched = graph.match(matches)
     while len(matched) < len(messages):
         depth = len(matched)
@@ -171,51 +180,57 @@ def _match(
         for node_id in _candidates(graph, parent, messages[depth], key):
             if rendered is None:
                 rendered = renderer.render(messages, tools)
-            swapped = [*messages[:depth], graph.nodes[node_id].message, *messages[depth + 1 :]]
-            if renderer.render(swapped, tools).token_ids == rendered.token_ids:
+                rendered_media = _identities(rendered.media, 0)
+            prefix = [graph.nodes[nid].message for nid in matched]
+            swapped = [*prefix, graph.nodes[node_id].message, *messages[depth + 1 :]]
+            candidate_rendered = renderer.render(swapped, tools)
+            if (
+                candidate_rendered.token_ids == rendered.token_ids
+                and _identities(candidate_rendered.media, 0) == rendered_media
+            ):
                 same = node_id
                 break
         if same is None:
             break
-        graph.alias(parent, matches[depth], same)
-        matched += [same, *graph.match(matches[depth + 1 :], parent=same)]
-    return matched, rendered
+        aliases.append((depth, parent, matches[depth], same))
+        matched.append(same)
+        matched.extend(graph.match(matches, parent=same, start=depth + 1))
+    return matched, rendered, aliases
 
 
 def _candidates(
     graph: MessageGraph, parent: int | None, message: Mapping[str, Any], key: hashing.MatchKey
 ) -> list[int]:
-    """Children of ``parent`` that may be ``message`` spelled differently, one per spelling.
+    """Unshadowed children of ``parent`` that may be ``message`` spelled differently, newest first.
 
-    A child qualifies if its fields equal the message's once empty strings are
-    dropped too, and it was matched by this call's key: the same tools and
-    model. Siblings with the same match hash render alike, so only one is
-    tried: the latest, the one history continues from, as in
-    ``MessageGraph.add``.
+    A child qualifies if its loose digest equals the message's, it is not
+    shadowed by a newer sibling, and it was matched by this call's key: the same
+    tools and model. Because shadowed siblings are skipped, each distinct match
+    hash appears at most once (its latest sibling, which history continues from).
     """
     loose = _loose(message, key)
     found: list[int] = []
-    for node_id in graph.children(parent):
+    for node_id in reversed(graph.children(parent)):
+        if graph.shadowed_by(node_id) is not None:
+            continue
         node = graph.nodes[node_id]
         if _loose(node.message, key) != loose:
             continue
         if key(node.message) != node.match_hash:
             continue
         found.append(node_id)
-
-    by_spelling: dict[str, int] = {}
-    for node_id in sorted(found, reverse=True):
-        by_spelling.setdefault(graph.nodes[node_id].match_hash, node_id)
-    return list(by_spelling.values())
+    return found
 
 
-def _loose(message: Mapping[str, Any], key: hashing.MatchKey) -> dict[str, Any]:
-    """The fields ``key`` matches ``message`` on, with empty strings dropped as well as empty values."""
-    loose = {}
-    for field, value in key.fields(message).items():
-        if value != "":
-            loose[field] = value
-    return loose
+def _loose(message: Mapping[str, Any], key: hashing.MatchKey) -> str:
+    """Comparison digest for candidate discovery: drops empty strings, collapses reasoning aliases,
+    and normalizes JSON object tool arguments preserving key order."""
+    loose = {field: value for field, value in key.fields(message).items() if value != ""}
+    if loose.get("role") == "assistant":
+        hashing.collapse_reasoning_aliases(loose)
+    if isinstance(loose.get("tool_calls"), list):
+        loose["tool_calls"] = [hashing.normalize_tool_call(call) for call in loose["tool_calls"]]
+    return hashing.digest(loose)
 
 
 def _bridge(
@@ -225,6 +240,8 @@ def _bridge(
     tools: Sequence[Mapping[str, Any]] | None,
     matched: list[int],
     matches: list[str],
+    raw_matches: list[str],
+    aliases: Sequence[tuple[int, int | None, str, int]],
 ) -> Plan | None:
     """Extend the deepest matched model call, if there is one and the renderer agrees."""
     for depth in range(len(matched) - 1, -1, -1):
@@ -253,6 +270,8 @@ def _bridge(
             matches=matches,
             media=[*previous_media, *rendered.media],
             chunk_media=attribute_media(list(rendered.media), rendered.reused, chunks),
+            raw_matches=raw_matches,
+            aliases=tuple(aliases),
         )
     return None
 
@@ -360,23 +379,43 @@ def commit(
     routed = _Routing(output.routed_experts, output.routed_start, total)
     routed.replace_placeholder(graph, turn.parent, turn.prefix_len)
 
+    tail_aliases: dict[int, tuple[int | None, str, int]] = {}
+    for depth, alias_parent, alias_match, alias_node in turn.aliases:
+        if depth < turn.tail_start:
+            graph.alias(alias_parent, alias_match, alias_node)
+        else:
+            tail_aliases[depth] = (alias_parent, alias_match, alias_node)
+
     parent, position = turn.parent, turn.prefix_len
     for offset, chunk in enumerate(turn.chunks):
         index = turn.tail_start + offset
+        media = turn.chunk_media[offset]
+        resolved_match = turn.matches[index]
+        raw_match = turn.raw_matches[index] if turn.raw_matches else resolved_match
+        resolved_delta = hashing.client_token_delta_hash(resolved_match, chunk, media)
+        if resolved_match != raw_match and graph.has_delta(parent, resolved_delta):
+            match_hash, delta_hash = resolved_match, resolved_delta
+        else:
+            match_hash = raw_match
+            delta_hash = hashing.client_token_delta_hash(raw_match, chunk, media)
         node, new = graph.add(
             parent,
             role=messages[index].get("role"),
             author="client",
             message=messages[index],
-            match_hash=turn.matches[index],
-            delta_hash=hashing.client_token_delta_hash(turn.matches[index], chunk, turn.chunk_media[offset]),
+            match_hash=match_hash,
+            delta_hash=delta_hash,
             created_at=call.t_start,
             tokens=NodeTokens(
                 token_ids=list(chunk),
                 routed_experts=routed.slice(position, len(chunk)),
-                media=list(turn.chunk_media[offset]),
+                media=list(media),
             ),
         )
+        if not new and index in tail_aliases:
+            alias_parent, alias_match, alias_node = tail_aliases[index]
+            if parent == alias_parent and node.id == alias_node:
+                graph.alias(alias_parent, alias_match, alias_node)
         parent, position = node.id, position + len(chunk)
 
     tokens = [*turn.scaffold, *output.completion_ids]

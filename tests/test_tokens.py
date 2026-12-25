@@ -840,3 +840,368 @@ async def test_one_full_render_costs_one_unbridged_call_not_the_rest_of_the_traj
         bridged = [call.bridged for node in graph if node.author == "model" for call in node.calls]
         assert bridged == [None, True, False, True, True]
         assert (await stack.finish(created["id"]))["unbridged_calls"] == 1
+
+
+class CompactingRenderer(FakeRenderer):
+    """Models a real chat template that parses tool arguments via ``json.loads`` (order-preserving)
+    and renders both ``reasoning_content`` and ``reasoning`` alike."""
+
+    def _message(self, message: dict[str, Any], start: int) -> tuple[list[int], list[Any]]:
+        import json
+
+        normalized = dict(message)
+        if not normalized.get("reasoning_content") and normalized.get("reasoning"):
+            normalized["reasoning_content"] = normalized["reasoning"]
+        if isinstance(normalized.get("tool_calls"), list):
+            calls = []
+            for call in normalized["tool_calls"]:
+                fn = call.get("function")
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                    try:
+                        parsed = json.loads(fn["arguments"])
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        call = {
+                            **call,
+                            "function": {
+                                **fn,
+                                "arguments": json.dumps(parsed, separators=(",", ":"), ensure_ascii=False),
+                            },
+                        }
+                calls.append(call)
+            normalized["tool_calls"] = calls
+        return super()._message(normalized, start)
+
+
+async def test_token_mode_bridges_order_preserving_json_argument_replay_and_forks_on_reorder() -> None:
+    completion = [*encode('CALL:search:{"x": 1, "y": 2}'), END]
+    async with token_stack(completion=lambda prompt, sampling: completion) as stack:
+        stack.server.backend.renderer = stack.renderer = CompactingRenderer()  # type: ignore[attr-defined]
+        created = await stack.create()
+        first = await client(created["base_url"]).chat.completions.create(
+            model="policy", messages=[user("q")], tools=TOOLS
+        )
+        returned = first.choices[0].message.model_dump(exclude_none=True)
+        assert returned["tool_calls"][0]["function"]["arguments"] == '{"x": 1, "y": 2}'
+
+        def replay_with(args: str) -> dict:
+            call = {**returned["tool_calls"][0], "function": {"name": "search", "arguments": args}}
+            return {"role": "assistant", "tool_calls": [call]}
+
+        tool_result = {"role": "tool", "tool_call_id": returned["tool_calls"][0]["id"], "content": "found"}
+
+        # Order-preserving compact replay bridges cleanly using the model's exact sampled tokens.
+        await _post(
+            stack,
+            created,
+            {"model": "policy", "messages": [user("q"), replay_with('{"x":1,"y":2}'), tool_result], "tools": TOOLS},
+        )
+        renders_after_first_alias = stack.renderer.renders
+        # Second compact replay hits the cached alias with zero additional renders.
+        await _post(
+            stack,
+            created,
+            {"model": "policy", "messages": [user("q"), replay_with('{"x":1,"y":2}'), tool_result], "tools": TOOLS},
+        )
+        assert stack.renderer.renders == renders_after_first_alias
+
+        # Reordered keys change rendered tokens and must fork (unbridged).
+        await _post(
+            stack,
+            created,
+            {"model": "policy", "messages": [user("q"), replay_with('{"y":2,"x":1}'), tool_result], "tools": TOOLS},
+        )
+
+        graph = stack.server.trajectories[created["id"]].graph
+        key = MatchKey.tokens(hashing_tools_hash(TOOLS), "policy")
+        assert all(key(node.message) == node.match_hash for node in graph)
+        model_nodes = [node for node in graph if node.author == "model"]
+        assert [call.bridged for node in model_nodes for call in node.calls] == [None, True, True, False]
+        # Bridged prompt keeps the exact spaced tokens sampled on turn 1.
+        first_prompt_and_reply = stack.engine.requests[0]["token_ids"] + completion
+        assert stack.engine.requests[1]["token_ids"][: len(first_prompt_and_reply)] == first_prompt_and_reply
+
+
+def hashing_tools_hash(tools: list[dict] | None) -> str:
+    from skycap.hashing import tools_hash
+
+    return tools_hash(tools)
+
+
+async def test_token_mode_raw_string_template_rejects_whitespace_json_change() -> None:
+    """When a template renders argument strings verbatim, whitespace changes tokens and must fork."""
+    completion = [*encode('CALL:search:{"x": 1}'), END]
+    async with token_stack(completion=lambda prompt, sampling: completion) as stack:
+        created = await stack.create()
+        first = await client(created["base_url"]).chat.completions.create(
+            model="policy", messages=[user("q")], tools=TOOLS
+        )
+        returned = first.choices[0].message.model_dump(exclude_none=True)
+        compact_call = {**returned["tool_calls"][0], "function": {"name": "search", "arguments": '{"x":1}'}}
+        replayed = {"role": "assistant", "tool_calls": [compact_call]}
+        tool_result = {"role": "tool", "tool_call_id": returned["tool_calls"][0]["id"], "content": "found"}
+
+        await _post(stack, created, {"model": "policy", "messages": [user("q"), replayed, tool_result], "tools": TOOLS})
+
+        graph = stack.server.trajectories[created["id"]].graph
+        assert [call.bridged for node in graph if node.author == "model" for call in node.calls] == [None, False]
+
+
+async def test_token_mode_reasoning_field_alias_bridges_when_template_agrees_and_forks_otherwise() -> None:
+    thinking = [*encode("THINK:hmm|answer"), END]
+    # CompactingRenderer treats `reasoning` and `reasoning_content` alike -> bridges.
+    async with token_stack(completion=lambda prompt, sampling: thinking) as stack:
+        stack.server.backend.renderer = stack.renderer = CompactingRenderer()  # type: ignore[attr-defined]
+        created = await stack.create()
+        await client(created["base_url"]).chat.completions.create(model="policy", messages=[user("q")])
+        await _post(
+            stack,
+            created,
+            {
+                "model": "policy",
+                "messages": [user("q"), {"role": "assistant", "content": "answer", "reasoning": "hmm"}, user("next")],
+            },
+        )
+        graph = stack.server.trajectories[created["id"]].graph
+        assert [call.bridged for node in graph if node.author == "model" for call in node.calls] == [None, True]
+
+    # Default FakeRenderer only reads `reasoning_content` -> `reasoning` renders differently and forks.
+    async with token_stack(completion=lambda prompt, sampling: thinking) as stack:
+        created = await stack.create()
+        await client(created["base_url"]).chat.completions.create(model="policy", messages=[user("q")])
+        await _post(
+            stack,
+            created,
+            {
+                "model": "policy",
+                "messages": [user("q"), {"role": "assistant", "content": "answer", "reasoning": "hmm"}, user("next")],
+            },
+        )
+        graph = stack.server.trajectories[created["id"]].graph
+        assert [call.bridged for node in graph if node.author == "model" for call in node.calls] == [None, False]
+
+
+async def test_token_mode_alias_full_render_fork_preserves_raw_hash_and_recovers_bridging() -> None:
+    """When an aliased model node declines to bridge and full-renders to a new client fork,
+    the new client node must carry its own raw match hash so subsequent turns bridge from it."""
+    replies = iter(['CALL:search:{"x": 1}', "second", "third"])
+    async with token_stack(completion=lambda prompt, sampling: [*encode(next(replies)), END]) as stack:
+        stack.server.backend.renderer = stack.renderer = CompactingRenderer()  # type: ignore[attr-defined]
+        created = await stack.create()
+        first = await client(created["base_url"]).chat.completions.create(
+            model="policy", messages=[user("q")], tools=TOOLS
+        )
+        returned = first.choices[0].message.model_dump(exclude_none=True)
+        compact_call = {**returned["tool_calls"][0], "function": {"name": "search", "arguments": '{"x":1}'}}
+        replayed = {"role": "assistant", "tool_calls": [compact_call]}
+        tool_result = {"role": "tool", "tool_call_id": returned["tool_calls"][0]["id"], "content": "found"}
+
+        # Force full render on turn 2: sampled tokens were spaced while full render is compact -> fork.
+        stack.renderer.no_bridge = True
+        await _post(stack, created, {"model": "policy", "messages": [user("q"), replayed, tool_result], "tools": TOOLS})
+
+        # Re-enable bridging on turn 3: must follow the new client fork and bridge from turn 2's reply.
+        stack.renderer.no_bridge = False
+        await _post(
+            stack,
+            created,
+            {
+                "model": "policy",
+                "messages": [
+                    user("q"),
+                    replayed,
+                    tool_result,
+                    {"role": "assistant", "content": "second"},
+                    user("more"),
+                ],
+                "tools": TOOLS,
+            },
+        )
+
+        graph = stack.server.trajectories[created["id"]].graph
+        key = MatchKey.tokens(hashing_tools_hash(TOOLS), "policy")
+        for node in graph:
+            assert key(node.message) == node.match_hash, f"node {node.id} violated match_hash invariant"
+        bridged = [call.bridged for node in graph if node.author == "model" for call in node.calls]
+        assert bridged == [None, False, True]
+        assert (await stack.finish(created["id"]))["unbridged_calls"] == 1
+
+
+async def test_token_mode_stale_alias_invalidated_by_newer_same_spelling_sample() -> None:
+    """After resampling a newer sibling with the same canonical hash, a later compact replay must
+    bridge from the newer unshadowed sample, never the shadowed older one."""
+    replies = iter(['CALL:search:{"x": 1}', "after-first", 'CALL:search:{"x": 1}', "after-second"])
+    async with token_stack(completion=lambda prompt, sampling: [*encode(next(replies)), END]) as stack:
+        stack.server.backend.renderer = stack.renderer = CompactingRenderer()  # type: ignore[attr-defined]
+        created = await stack.create()
+        llm = client(created["base_url"])
+
+        first = await llm.chat.completions.create(model="policy", messages=[user("q")], tools=TOOLS, top_p=1.0)
+        returned = first.choices[0].message.model_dump(exclude_none=True)
+        compact_call = {**returned["tool_calls"][0], "function": {"name": "search", "arguments": '{"x":1}'}}
+        replayed = {"role": "assistant", "tool_calls": [compact_call]}
+        tool_result = {"role": "tool", "tool_call_id": returned["tool_calls"][0]["id"], "content": "found"}
+
+        # Turn 2 aliases compact -> first model node (node 1).
+        await _post(stack, created, {"model": "policy", "messages": [user("q"), replayed, tool_result], "tools": TOOLS})
+        # Turn 3 resamples under top_p=0.5 -> new model node shadows node 1.
+        await llm.chat.completions.create(model="policy", messages=[user("q")], tools=TOOLS, top_p=0.5)
+
+        graph = stack.server.trajectories[created["id"]].graph
+        first_model, second_model = graph.children(0)
+        assert graph.shadowed_by(first_model) == second_model
+
+        # Turn 4 replays compact with a new tool result -> must attach to second_model, not shadowed first_model.
+        tool_result_2 = {"role": "tool", "tool_call_id": returned["tool_calls"][0]["id"], "content": "found-2"}
+        await _post(
+            stack, created, {"model": "policy", "messages": [user("q"), replayed, tool_result_2], "tools": TOOLS}
+        )
+
+        last_model = graph.nodes[-1]
+        assert second_model in graph.path_to(last_model.id)
+        assert first_model not in graph.path_to(last_model.id)
+        assert last_model.calls[0].bridged is True
+
+
+async def test_failed_token_request_does_not_publish_aliases() -> None:
+    """A request refused before commit (e.g. context_length_exceeded) must not mutate graph aliases."""
+    completion = [*encode('CALL:search:{"x": 1}'), END]
+    async with token_stack(completion=lambda prompt, sampling: completion, max_model_len=55) as stack:
+        stack.server.backend.renderer = stack.renderer = CompactingRenderer()  # type: ignore[attr-defined]
+        created = await stack.create()
+        first = await client(created["base_url"]).chat.completions.create(
+            model="policy", messages=[user("q")], tools=TOOLS
+        )
+        returned = first.choices[0].message.model_dump(exclude_none=True)
+        compact_call = {**returned["tool_calls"][0], "function": {"name": "search", "arguments": '{"x":1}'}}
+        replayed = {"role": "assistant", "tool_calls": [compact_call]}
+        long_result = {"role": "tool", "tool_call_id": returned["tool_calls"][0]["id"], "content": "x" * 100}
+
+        async with stack.http.post(
+            f"{created['base_url']}/chat/completions",
+            json={"model": "policy", "messages": [user("q"), replayed, long_result], "tools": TOOLS},
+        ) as response:
+            assert response.status == 400
+
+        graph = stack.server.trajectories[created["id"]].graph
+        assert graph._aliases == {}
+
+
+async def test_bridged_turn_with_changed_tokens_for_aliased_client_message_keeps_raw_hash() -> None:
+    """When a bridged turn re-renders an aliased client message after the deepest model node to different
+    tokens, the newly created client fork must use the raw request hash, not the resolved alias hash."""
+    from skycap.tokens import turn
+    from skycap.tokens.engine import EngineOutput
+
+    class ShiftingBridgeRenderer(FakeRenderer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.extra_bridge_token = False
+
+        def bridge(self, previous_prompt, previous_completion, new_messages, tools, previous_media=()):
+            out = super().bridge(previous_prompt, previous_completion, new_messages, tools, previous_media)
+            if out is None or not self.extra_bridge_token:
+                return out
+            # Alter the first new message's tokens slightly while keeping attribution valid.
+            token_ids = list(out.token_ids)
+            tail_indices = list(out.tail_indices)
+            token_ids.insert(out.reused + 2, 199)
+            tail_indices.insert(2, 0)
+            return type(out)(token_ids=token_ids, tail_indices=tail_indices, reused=out.reused, media=out.media)
+
+    from skycap.graph import CallInfo, MessageGraph
+
+    graph = MessageGraph()
+    renderer = ShiftingBridgeRenderer()
+    key = MatchKey.tokens("", "policy")
+
+    # Turn 1: user("q") -> model reply "a1"
+    m1 = [user("q")]
+    p1 = turn.plan(graph, renderer, m1, None, key)
+    c1 = [*encode("a1"), END]
+    r1 = renderer.parse(c1, None)
+    turn.commit(
+        graph,
+        p1,
+        messages=m1,
+        reply=r1,
+        reply_match=key(r1),
+        output=EngineOutput(c1, [0.0] * len(c1), "stop"),
+        call=CallInfo(t_start=0.0, t_end=1.0, model="policy"),
+    )
+
+    # Turn 2: adds client node with name="" after model node 1.
+    m2 = [user("q"), r1, {**user("next"), "name": ""}]
+    p2 = turn.plan(graph, renderer, m2, None, key)
+    c2 = [*encode("a2"), END]
+    r2 = renderer.parse(c2, None)
+    turn.commit(
+        graph,
+        p2,
+        messages=m2,
+        reply=r2,
+        reply_match=key(r2),
+        output=EngineOutput(c2, [0.0] * len(c2), "stop"),
+        call=CallInfo(t_start=1.0, t_end=2.0, model="policy"),
+    )
+
+    # Turn 3: respells client node without name="", and bridge produces different tokens for it.
+    renderer.extra_bridge_token = True
+    m3 = [user("q"), r1, user("next")]
+    p3 = turn.plan(graph, renderer, m3, None, key)
+    assert p3.bridged is True
+    c3 = [*encode("a3"), END]
+    r3 = renderer.parse(c3, None)
+    turn.commit(
+        graph,
+        p3,
+        messages=m3,
+        reply=r3,
+        reply_match=key(r3),
+        output=EngineOutput(c3, [0.0] * len(c3), "stop"),
+        call=CallInfo(t_start=2.0, t_end=3.0, model="policy"),
+    )
+
+    for node in graph:
+        assert key(node.message) == node.match_hash, f"node {node.id} violated match_hash invariant"
+
+
+async def test_token_mode_match_rejects_candidate_with_different_media_identities() -> None:
+    """Render equivalence in `_match` must verify media identities, not only token_ids."""
+    from skycap.graph import CallInfo, MessageGraph
+    from skycap.tokens import turn
+    from skycap.tokens.engine import EngineOutput
+    from skycap.tokens.renderer import Media, Rendered
+
+    class MediaDifferingRenderer(FakeRenderer):
+        def render(self, messages, tools):
+            out = super().render(messages, tools)
+            # Same token_ids, but media hash depends on whether `name` is present on the user message.
+            tag = "with_name" if any("name" in m for m in messages) else "plain"
+            media = (Media("image", 1, 1, tag),)
+            return Rendered(token_ids=out.token_ids, tail_indices=out.tail_indices, media=media)
+
+    graph = MessageGraph()
+    renderer = MediaDifferingRenderer()
+    key = MatchKey.tokens("", "policy")
+
+    m1 = [{**user("q"), "name": ""}]
+    p1 = turn.plan(graph, renderer, m1, None, key)
+    c1 = [*encode("a1"), END]
+    r1 = renderer.parse(c1, None)
+    turn.commit(
+        graph,
+        p1,
+        messages=m1,
+        reply=r1,
+        reply_match=key(r1),
+        output=EngineOutput(c1, [0.0] * len(c1), "stop"),
+        call=CallInfo(t_start=0.0, t_end=1.0, model="policy"),
+    )
+
+    # Same token_ids as m1, different media hash -> must NOT alias to node 0.
+    p2 = turn.plan(graph, renderer, [user("q"), r1, user("next")], None, key)
+    assert p2.bridged is False
+    assert p2.aliases == ()
+    assert p2.parent is None

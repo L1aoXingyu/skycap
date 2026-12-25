@@ -30,10 +30,26 @@ class Harness:
         self.graph = MessageGraph()
         self.clock = 0.0
 
-    def call(self, messages, reply, *, tools=None, model="policy", **sampling):
+    def call(
+        self,
+        messages,
+        reply,
+        *,
+        tools=None,
+        model="policy",
+        match_json_arguments: bool = True,
+        **sampling,
+    ):
         self.clock += 1.0
         info = CallInfo(t_start=self.clock, t_end=self.clock + 0.5, model=model, sampling=sampling)
-        return self.graph.commit_text(messages, reply, tools=tools, model=model, call=info)
+        return self.graph.commit_text(
+            messages,
+            reply,
+            tools=tools,
+            model=model,
+            call=info,
+            match_json_arguments=match_json_arguments,
+        )
 
     def shape(self) -> list[tuple[int | None, str, str]]:
         """``(parent, author, content)`` per node, in creation order."""
@@ -343,3 +359,246 @@ def test_add_rejects_an_unknown_parent() -> None:
     graph = MessageGraph()
     with pytest.raises(KeyError):
         graph.add(7, role="user", author="client", message=user("q"), match_hash="m", delta_hash="m", created_at=0.0)
+
+
+def _tool_reply(arguments: str, *, content: str | None = None, flat: bool = False, **extra) -> dict:
+    call = (
+        {"id": "1", "name": "search", "arguments": arguments}
+        if flat
+        else {"id": "1", "type": "function", "function": {"name": "search", "arguments": arguments}}
+    )
+    msg: dict = {"role": "assistant", "tool_calls": [call], **extra}
+    if content is not None:
+        msg["content"] = content
+    return msg
+
+
+def _assert_all_match_hashes_valid(graph: MessageGraph, *, tools=None, model: str | None = "policy") -> None:
+    from skycap.hashing import MatchKey, tools_hash
+
+    key = MatchKey.text(tools_hash(tools), model)
+    for node in graph:
+        assert key(node.message) == node.match_hash, f"node {node.id} match_hash mismatch"
+
+
+@pytest.mark.parametrize(
+    "enabled, original, replay, expected_matched",
+    [
+        # Order-preserving whitespace and Unicode escape normalization.
+        (True, '{"x": 1, "y": 2}', '{"x":1,"y":2}', 2),
+        (False, '{"x": 1, "y": 2}', '{"x":1,"y":2}', 1),
+        (True, '{"a": "\\u4e2d\\u6587"}', '{"a":"中文"}', 2),
+        # Lone UTF-16 surrogate must stay ASCII-safe and never crash orjson.
+        (True, '{"a": "\\ud800"}', '{"a":"\\ud800"}', 2),
+        # Key reordering (top-level and nested) MUST fork because templates iterate dicts in order.
+        (True, '{"x": 1, "y": 2}', '{"y":2,"x":1}', 1),
+        (True, '{"o": {"x": 1, "y": 2}}', '{"o":{"y":2,"x":1}}', 1),
+        # Numeric and boolean types must never collide.
+        (True, '{"x": 1}', '{"x": 1.0}', 1),
+        (True, '{"x": 1}', '{"x": true}', 1),
+        (True, '{"x": 1.0}', '{"x": true}', 1),
+        (True, '{"x": -0.0}', '{"x": 0.0}', 1),
+        (True, '{"x": -0.0}', '{"x": 0}', 1),
+        # Arbitrary-precision integers above 2^53 and u64::MAX stay distinct.
+        (True, '{"x": 9007199254740993}', '{"x":9007199254740992}', 1),
+        (True, '{"x": 18446744073709551617}', '{"x":18446744073709551616}', 1),
+        (True, '{"x": 18446744073709551617}', '{"x":18446744073709551617}', 2),
+        # Duplicate keys (top-level and nested) are rejected from normalization.
+        (True, '{"a": 1, "a": 2}', '{"a":2}', 1),
+        (True, '{"o": {"a": 1, "a": 2}}', '{"o":{"a":2}}', 1),
+        # Non-standard constants and overflow-to-infinity are rejected.
+        (True, '{"a": NaN}', '{"a":NaN}', 1),
+        (True, '{"a": Infinity}', '{"a":Infinity}', 1),
+        (True, '{"a": -Infinity}', '{"a":-Infinity}', 1),
+        (True, '{"a": 1e999}', '{"a":1e999}', 1),
+        # Non-dict and malformed JSON stay exact-only.
+        (True, "[1, 2]", "[1,2]", 1),
+        (True, " 42 ", "42", 1),
+        (True, " null ", "null", 1),
+        (True, '{"x":', '{"x": ', 1),
+    ],
+)
+def test_text_mode_json_argument_fallback_matching(
+    enabled: bool, original: str, replay: str, expected_matched: int
+) -> None:
+    h = Harness()
+    sent = _tool_reply(original)
+    h.call([user("q")], sent, match_json_arguments=enabled)
+    turn = h.call([user("q"), _tool_reply(replay), user("next")], assistant("done"), match_json_arguments=enabled)
+
+    assert turn.matched == expected_matched
+    # Stored node message is never rewritten or mutated in place.
+    assert h.graph.nodes[1].message["tool_calls"][0]["function"]["arguments"] == original
+    _assert_all_match_hashes_valid(h.graph)
+
+
+def test_text_mode_json_argument_handles_deep_nesting_and_huge_ints_without_crashing() -> None:
+    deep = '{"a":' * 1500 + "1" + "}" * 1500
+    huge_int = '{"a": ' + "9" * 5000 + "}"
+
+    for payload in (deep, huge_int):
+        h = Harness()
+        h.call([user("q")], _tool_reply(payload))
+        exact = h.call([user("q"), _tool_reply(payload), user("next")], assistant("done"))
+        assert exact.matched == 2
+        diff = h.call([user("q"), _tool_reply(payload + " "), user("other")], assistant("done2"))
+        assert diff.matched == 1
+        _assert_all_match_hashes_valid(h.graph)
+
+
+def test_text_mode_flat_tool_call_arguments_normalize_without_mutating_stored_message() -> None:
+    h = Harness()
+    original_msg = _tool_reply('{"x": 1, "y": 2}', flat=True)
+    h.call([user("q")], original_msg)
+    turn = h.call([user("q"), _tool_reply('{"x":1,"y":2}', flat=True), user("next")], assistant("done"))
+
+    assert turn.matched == 2
+    assert h.graph.nodes[1].message["tool_calls"][0]["arguments"] == '{"x": 1, "y": 2}'
+    assert original_msg["tool_calls"][0]["arguments"] == '{"x": 1, "y": 2}'
+
+
+def test_distinct_json_argument_samples_keep_distinct_model_nodes() -> None:
+    """Two model samples differing in JSON whitespace remain two nodes with distinct delta hashes."""
+    h = Harness()
+    first = h.call([user("q")], _tool_reply('{"x": 1}'))
+    second = h.call([user("q")], _tool_reply('{"x":1}'))
+
+    assert first.output != second.output
+    assert len(h.graph) == 3
+    assert h.graph.nodes[first.output].match_hash != h.graph.nodes[second.output].match_hash
+    assert h.graph.nodes[first.output].delta_hash != h.graph.nodes[second.output].delta_hash
+
+
+def test_text_mode_fallback_uses_digest_not_python_equality_for_other_fields() -> None:
+    """Python treats 1 == 1.0 == True, so non-argument metadata must be compared by canonical digest."""
+    h = Harness()
+    h.call([user("q")], _tool_reply('{"x": 1}', provider_specific_fields={"flag": 1}))
+    turn_bool = h.call(
+        [user("q"), _tool_reply('{"x":1}', provider_specific_fields={"flag": True}), user("u1")],
+        assistant("a1"),
+    )
+    turn_float = h.call(
+        [user("q"), _tool_reply('{"x":1}', provider_specific_fields={"flag": 1.0}), user("u2")],
+        assistant("a2"),
+    )
+
+    assert turn_bool.matched == 1
+    assert turn_float.matched == 1
+
+
+@pytest.mark.parametrize(
+    "stored, replayed, expected_matched",
+    [
+        # Single reasoning field aliased either direction.
+        (assistant("ok", reasoning="think"), assistant("ok", reasoning_content="think"), 2),
+        (assistant("ok", reasoning_content="think"), assistant("ok", reasoning="think"), 2),
+        # Mirrored twin fields collapsed when client replays one.
+        (
+            assistant("ok", reasoning="think", reasoning_content="think"),
+            assistant("ok", reasoning_content="think"),
+            2,
+        ),
+        (
+            assistant("ok", reasoning="think", reasoning_content="think"),
+            assistant("ok", reasoning="think"),
+            2,
+        ),
+        # Conflicting twin fields must NOT collapse.
+        (
+            assistant("ok", reasoning="A", reasoning_content="B"),
+            assistant("ok", reasoning="A"),
+            1,
+        ),
+        # Whitespace-only reasoning must NOT be silently dropped on replay.
+        (assistant("ok", reasoning_content="\n"), assistant("ok"), 1),
+        # Empty string reasoning vs omitted matches on fallback.
+        (assistant("ok", reasoning=""), assistant("ok"), 2),
+        # Empty content alongside tool calls matches absent content, unlike plain empty content.
+        (_tool_reply('{"x": 1}', content=""), _tool_reply('{"x":1}'), 2),
+    ],
+)
+def test_text_mode_reasoning_and_tool_empty_content_fallback(
+    stored: dict, replayed: dict, expected_matched: int
+) -> None:
+    h = Harness()
+    h.call([user("q")], stored)
+    turn = h.call([user("q"), replayed, user("next")], assistant("done"))
+
+    assert turn.matched == expected_matched
+    _assert_all_match_hashes_valid(h.graph)
+
+
+def test_stale_alias_does_not_continue_a_shadowed_model_sibling() -> None:
+    """Adding a newer sibling with the same canonical hash invalidates aliases to the shadowed node."""
+    h = Harness()
+    first = h.call([user("q")], _tool_reply('{"x": 1}'), top_p=1.0)
+    # Compact replay caches alias H_compact -> first.output (node 1).
+    t1 = h.call([user("q"), _tool_reply('{"x":1}'), user("u1")], assistant("a1"))
+    assert t1.matched == 2
+    assert h.graph.nodes[t1.input_leaf].parent == first.output
+
+    # Resample the original spaced spelling under different top_p -> node shadows first.output.
+    second = h.call([user("q")], _tool_reply('{"x": 1}'), top_p=0.9)
+    assert h.graph.shadowed_by(first.output) == second.output
+
+    # A subsequent compact replay must follow the unshadowed newer sibling, never the shadowed node.
+    t2 = h.call([user("q"), _tool_reply('{"x":1}'), user("u2")], assistant("a2"))
+    assert t2.matched == 2
+    assert h.graph.nodes[t2.input_leaf].parent == second.output
+    _assert_all_match_hashes_valid(h.graph)
+
+
+def test_stale_alias_invalidated_when_a_newer_equivalent_spelling_arrives() -> None:
+    """A newer sibling with a third equivalent spelling wins over an older cached alias."""
+    h = Harness()
+    first = h.call([user("q")], _tool_reply('{"x": 1}'))
+    t1 = h.call([user("q"), _tool_reply('{"x":1}'), user("u1")], assistant("a1"))
+    assert h.graph.nodes[t1.input_leaf].parent == first.output
+
+    # New sibling with a different canonical spelling that is also JSON-equivalent.
+    second = h.call([user("q")], _tool_reply('{"x":  1}'))
+    assert second.output != first.output
+
+    t2 = h.call([user("q"), _tool_reply('{"x":1}'), user("u2")], assistant("a2"))
+    assert t2.matched == 2
+    assert h.graph.nodes[t2.input_leaf].parent == second.output
+
+
+def test_exact_sibling_overrides_cached_alias_without_shadowing_original() -> None:
+    h = Harness()
+    first = h.call([user("q")], _tool_reply('{"x": 1}'))
+    h.call([user("q"), _tool_reply('{"x":1}'), user("u1")], assistant("a1"))
+
+    exact = h.call([user("q")], _tool_reply('{"x":1}'))
+    t2 = h.call([user("q"), _tool_reply('{"x":1}'), user("u2")], assistant("a2"))
+
+    assert h.graph.shadowed_by(first.output) is None
+    assert h.graph.nodes[t2.input_leaf].parent == exact.output
+
+
+def test_text_fallback_respects_tools_and_model_provenance() -> None:
+    """Fallback must never alias a child created under a different tool set or model."""
+    h = Harness()
+    h.call([user("q")], _tool_reply('{"x": 1}'), tools=SEARCH, model="large")
+
+    diff_tools = h.call([user("q"), _tool_reply('{"x":1}'), user("u1")], assistant("a1"), tools=EDIT, model="large")
+    diff_model = h.call([user("q"), _tool_reply('{"x":1}'), user("u2")], assistant("a2"), tools=SEARCH, model="small")
+    same_both = h.call([user("q"), _tool_reply('{"x":1}'), user("u3")], assistant("a3"), tools=SEARCH, model="large")
+
+    assert diff_tools.matched == 0
+    assert diff_model.matched == 0
+    assert same_both.matched == 2
+
+
+def test_text_fallback_walks_multiple_alias_depths_in_one_request() -> None:
+    h = Harness()
+    h.call([user("q")], _tool_reply('{"x": 1}'))
+    h.call([user("q"), _tool_reply('{"x": 1}'), user("u1")], _tool_reply('{"y": 2}'))
+    turn = h.call(
+        [user("q"), _tool_reply('{"x":1}'), user("u1"), _tool_reply('{"y":2}'), user("u2")],
+        assistant("done"),
+    )
+
+    assert turn.matched == 4
+    assert len(h.graph.paths()) == 1
+    _assert_all_match_hashes_valid(h.graph)

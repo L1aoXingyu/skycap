@@ -32,6 +32,7 @@ from skycap.dialects.base import (
     Turn,
     sse_data,
 )
+from skycap.hashing import REASONING_FIELDS
 
 
 class ChatDialect(Dialect):
@@ -104,7 +105,7 @@ class StreamAssembler(Assembler):
 
     role: str = "assistant"
     content: list[str] = field(default_factory=list)
-    reasoning: list[str] = field(default_factory=list)
+    reasoning: dict[str, list[str]] = field(default_factory=dict)
     tool_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
     finish_reason: str | None = None
     usage: dict[str, Any] | None = None
@@ -148,9 +149,9 @@ class StreamAssembler(Assembler):
                 self.role = delta["role"]
             if isinstance(delta.get("content"), str):
                 self.content.append(delta["content"])
-            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-            if isinstance(reasoning, str):
-                self.reasoning.append(reasoning)
+            for name in REASONING_FIELDS:
+                if isinstance(delta.get(name), str):
+                    self.reasoning.setdefault(name, []).append(delta[name])
             for call in delta.get("tool_calls") or ():
                 if isinstance(call, dict):
                     self._tool_call(call)
@@ -172,12 +173,14 @@ class StreamAssembler(Assembler):
     def reply(self) -> Reply:
         if self.finish_reason is None:
             raise ValueError("stream ended without a finish_reason")
-        message: dict[str, Any] = {
-            "role": self.role,
-            "content": "".join(self.content) if self.content else None,
-        }
-        if self.reasoning:
-            message["reasoning_content"] = "".join(self.reasoning)
+        reasoning = {name: text for name, parts in self.reasoning.items() if (text := "".join(parts))}
+        text = "".join(self.content)
+        has_other = bool(self.tool_calls or reasoning)
+        content: str | None = text if (text or (self.content and not has_other)) else None
+        message: dict[str, Any] = {"role": self.role, "content": content}
+        for name in REASONING_FIELDS:
+            if name in reasoning:
+                message[name] = reasoning[name]
         if self.tool_calls:
             message["tool_calls"] = [self.tool_calls[i] for i in sorted(self.tool_calls)]
         return Reply(message=message, finish_reason=self.finish_reason, usage=self.usage)

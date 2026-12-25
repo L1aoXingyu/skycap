@@ -45,6 +45,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument("--host", default="0.0.0.0")
     serve.add_argument("--port", type=int, default=8080)
+    text = serve.add_argument_group("text mode")
+    text.add_argument(
+        "--match-json-arguments",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="fall back to order-preserving JSON equivalence on tool-call arguments in text mode "
+        "(default: SKYCAP_MATCH_JSON_ARGUMENTS, enabled)",
+    )
     tokens = serve.add_argument_group("tokens mode")
     tokens.add_argument("--tokenizer", help="Hugging Face tokenizer name, rendered through `renderers`")
     tokens.add_argument("--model", default=None, help="model name sent to the engine (default: the request's)")
@@ -161,6 +169,7 @@ def build_server(args: argparse.Namespace) -> CaptureServer:
         args.upstream_url,
         mode=args.mode,
         api_key=os.environ.get(args.upstream_api_key_env),
+        match_json_arguments=args.match_json_arguments,
         tokenizer=args.tokenizer,
         renderer_pool_size=args.renderer_pool_size,
         processor_kwargs=args.processor_kwargs,
