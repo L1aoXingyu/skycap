@@ -118,3 +118,26 @@ def test_chat_template_kwargs_reach_the_renderer(monkeypatch: pytest.MonkeyPatch
     assert seen.pop("chat_template_kwargs") == {"reasoning_effort": 0.5}
     with pytest.raises(SystemExit, match="must be a JSON object"):
         build_server(build_parser().parse_args([*serve, "--chat-template-kwargs", "[0.5]"]))
+
+
+def test_text_mode_match_json_arguments_option_and_describe(monkeypatch: pytest.MonkeyPatch) -> None:
+    default_backend = build_backend("http://upstream")
+    assert default_backend.describe() == {"mode": "text", "match_json_arguments": True}
+
+    disabled_backend = build_backend("http://upstream", match_json_arguments=False)
+    assert disabled_backend.describe() == {"mode": "text", "match_json_arguments": False}
+
+    monkeypatch.setattr("skycap.env_vars.SKYCAP_MATCH_JSON_ARGUMENTS", False)
+    assert build_backend("http://upstream").describe() == {"mode": "text", "match_json_arguments": False}
+    assert build_backend("http://upstream", match_json_arguments=True).describe() == {
+        "mode": "text",
+        "match_json_arguments": True,
+    }
+
+    base = ["serve", "--upstream-url", "http://upstream"]
+    server_default = build_server(build_parser().parse_args(base))
+    assert server_default.backend.describe() == {"mode": "text", "match_json_arguments": False}
+    server_on = build_server(build_parser().parse_args([*base, "--match-json-arguments"]))
+    assert server_on.backend.describe() == {"mode": "text", "match_json_arguments": True}
+    server_off = build_server(build_parser().parse_args([*base, "--no-match-json-arguments"]))
+    assert server_off.backend.describe() == {"mode": "text", "match_json_arguments": False}

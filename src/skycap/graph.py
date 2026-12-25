@@ -142,7 +142,7 @@ class TextTurn:
 class MessageGraph:
     """One trajectory's graph."""
 
-    __slots__ = ("nodes", "tools", "_by_delta", "_by_match", "_children")
+    __slots__ = ("nodes", "tools", "_by_delta", "_by_match", "_aliases", "_children", "_fallback_keys")
 
     def __init__(self) -> None:
         self.nodes: list[Node] = []
@@ -150,11 +150,15 @@ class MessageGraph:
         self.tools: dict[str, list[dict[str, Any]]] = {}
         #: (parent id, delta hash) -> node id. How ``add`` finds a node it already made.
         self._by_delta: dict[tuple[int | None, str], int] = {}
-        #: (parent id, match hash) -> node id: the latest such sibling. How ``match`` walks a
-        #: request's history.
+        #: (parent id, match hash) -> node id: the latest such sibling (authoritative hashes only).
         self._by_match: dict[tuple[int | None, str], int] = {}
+        #: parent id -> {alias match hash: node id}. Disposable replay cache, invalidated whenever a
+        #: new child is added under that parent so exact matches and newest siblings always win.
+        self._aliases: dict[int | None, dict[str, int]] = {}
         #: parent id (``None`` for roots) -> child node ids, in creation order.
         self._children: dict[int | None, list[int]] = {}
+        #: (node id, match_json_arguments) -> cached text-mode fallback comparison digest.
+        self._fallback_keys: dict[tuple[int, bool], str] = {}
 
     def __len__(self) -> int:
         return len(self.nodes)
@@ -202,33 +206,100 @@ class MessageGraph:
         self.nodes.append(node)
         self._by_delta[(parent, delta_hash)] = node.id
         self._by_match[(parent, match_hash)] = node.id
+        self._aliases.pop(parent, None)
         self._children.setdefault(parent, []).append(node.id)
         return node, True
 
     # -- matching ----------------------------------------------------------------
+    def has_delta(self, parent: int | None, delta_hash: str) -> bool:
+        return (parent, delta_hash) in self._by_delta
+
     def child(self, parent: int | None, match_hash: str) -> int | None:
-        return self._by_match.get((parent, match_hash))
+        exact = self._by_match.get((parent, match_hash))
+        if exact is not None:
+            return exact
+        aliases = self._aliases.get(parent)
+        return None if aliases is None else aliases.get(match_hash)
 
     def alias(self, parent: int | None, match_hash: str, node: int) -> None:
-        """Match ``match_hash`` under ``parent`` to ``node``, a child whose message renders the same.
+        """Cache ``match_hash`` under ``parent`` as an alias for ``node``, a child whose message matches on replay.
 
-        Token mode records one when a request spells a message differently from
-        the node (``tokens.turn``), so later requests match it without rendering.
-        An existing match is kept.
+        Aliases are stored apart from authoritative ``_by_match`` entries and cleared whenever a
+        new child is added under ``parent``, so exact matches and newest siblings always win and
+        a shadowed node never receives new history.
         """
         if self.nodes[node].parent != parent:
             raise ValueError(f"node {node} is not a child of {parent}")
-        self._by_match.setdefault((parent, match_hash), node)
+        if (parent, match_hash) in self._by_match:
+            return
+        target = self._by_match[(parent, self.nodes[node].match_hash)]
+        self._aliases.setdefault(parent, {}).setdefault(match_hash, target)
 
-    def match(self, match_hashes: Sequence[str], parent: int | None = None) -> list[int]:
-        """The longest prefix of ``match_hashes`` already in the graph below ``parent``, as node ids."""
+    def match(self, match_hashes: Sequence[str], parent: int | None = None, *, start: int = 0) -> list[int]:
+        """The longest prefix of ``match_hashes[start:]`` already in the graph below ``parent``, as node ids."""
         matched: list[int] = []
-        for match in match_hashes:
-            node = self.child(parent, match)
+        for index in range(start, len(match_hashes)):
+            node = self.child(parent, match_hashes[index])
             if node is None:
                 break
             matched.append(node)
             parent = node
+        return matched
+
+    def _text_fallback_digest(self, node_id: int, *, match_json_arguments: bool) -> str:
+        cache_key = (node_id, match_json_arguments)
+        cached = self._fallback_keys.get(cache_key)
+        if cached is None:
+            cached = hashing.text_fallback_digest(
+                self.nodes[node_id].message, match_json_arguments=match_json_arguments
+            )
+            self._fallback_keys[cache_key] = cached
+        return cached
+
+    def _match_text(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        matches: Sequence[str],
+        key: hashing.MatchKey,
+        *,
+        match_json_arguments: bool,
+    ) -> list[int]:
+        """Walk the longest matching prefix of ``messages`` in text mode.
+
+        Exact hash lookups run first. On a miss, unshadowed children of the current
+        parent are checked in reverse creation order with conservative replay
+        equivalence (order-preserving JSON object arguments when enabled, mirrored
+        or aliased reasoning fields, and empty content alongside tool calls or
+        reasoning). Matched aliases are cached in ``_aliases``.
+        """
+        matched = self.match(matches)
+        while len(matched) < len(messages):
+            depth = len(matched)
+            parent = matched[-1] if matched else None
+            children = self._children.get(parent)
+            if not children:
+                break
+            message = messages[depth]
+            role = message.get("role")
+            req_digest = hashing.text_fallback_digest(message, match_json_arguments=match_json_arguments)
+            same = None
+            for node_id in reversed(children):
+                if self.shadowed_by(node_id) is not None:
+                    continue
+                node = self.nodes[node_id]
+                if node.role != role:
+                    continue
+                if self._text_fallback_digest(node_id, match_json_arguments=match_json_arguments) != req_digest:
+                    continue
+                if key(node.message) != node.match_hash:
+                    continue
+                same = node_id
+                break
+            if same is None:
+                break
+            self.alias(parent, matches[depth], same)
+            matched.append(same)
+            matched.extend(self.match(matches, parent=same, start=depth + 1))
         return matched
 
     def commit_text(
@@ -239,11 +310,12 @@ class MessageGraph:
         tools: Sequence[Mapping[str, Any]] | None,
         model: str | None,
         call: CallInfo,
+        match_json_arguments: bool = True,
     ) -> TextTurn:
         """Place one successful text-mode call.
 
         1. Hash each request message with the call's tools and model.
-        2. Walk the longest matching prefix.
+        2. Walk the longest matching prefix (exact hash first, replay fallback on miss).
         3. Add one client node per unmatched message, in order.
         4. Add the model's reply under the last one, or find it if it is
            already there, and record ``call`` on it.
@@ -256,7 +328,7 @@ class MessageGraph:
         call.tools = tools_key or None
         key = hashing.MatchKey.text(tools_key, model)
         matches = [key(message) for message in messages]
-        matched = self.match(matches)
+        matched = self._match_text(messages, matches, key, match_json_arguments=match_json_arguments)
         parent = matched[-1] if matched else None
         created: list[int] = []
         for message, match in zip(messages[len(matched) :], matches[len(matched) :], strict=True):

@@ -402,3 +402,56 @@ async def test_finish_after_a_restart_updates_a_shutdown_record(tmp_path: Path) 
     document = record.read_document(tmp_path, created["id"])
     assert finished["status"] == "finished"
     assert (document["status"], document["annotations"]) == ("finished", {"reward": 1.0})
+
+
+def test_aliases_are_disposable_and_fallback_matches_consistently_after_reload(tmp_path: Path) -> None:
+    """Aliases are not persisted, so reloading clears them while authoritative matches and fallback agree."""
+    trajectory = Trajectory(id="tr_alias_reload")
+    spaced = {
+        "role": "assistant",
+        "tool_calls": [{"id": "1", "type": "function", "function": {"name": "search", "arguments": '{"x": 1}'}}],
+    }
+    compact = {
+        "role": "assistant",
+        "tool_calls": [{"id": "1", "type": "function", "function": {"name": "search", "arguments": '{"x":1}'}}],
+    }
+    first = trajectory.graph.commit_text(
+        [{"role": "user", "content": "q"}],
+        spaced,
+        tools=None,
+        model="policy",
+        call=CallInfo(t_start=0.0, t_end=1.0, model="policy", sampling={"top_p": 1.0}),
+    )
+    second = trajectory.graph.commit_text(
+        [{"role": "user", "content": "q"}],
+        spaced,
+        tools=None,
+        model="policy",
+        call=CallInfo(t_start=2.0, t_end=3.0, model="policy", sampling={"top_p": 0.9}),
+    )
+    t_live = trajectory.graph.commit_text(
+        [{"role": "user", "content": "q"}, compact, {"role": "user", "content": "u1"}],
+        {"role": "assistant", "content": "a1"},
+        tools=None,
+        model="policy",
+        call=CallInfo(t_start=4.0, t_end=5.0, model="policy"),
+    )
+    assert trajectory.graph.shadowed_by(first.output) == second.output
+    assert trajectory.graph.nodes[t_live.input_leaf].parent == second.output
+
+    record.write(tmp_path, trajectory)
+    reloaded = record.load(tmp_path, trajectory.id)
+    assert reloaded.document() == trajectory.document()
+    assert reloaded.graph.shadowed_by(first.output) == second.output
+    assert reloaded.graph._aliases == {}
+
+    # Fallback after reload selects the exact same unshadowed sibling.
+    t_after = reloaded.graph.commit_text(
+        [{"role": "user", "content": "q"}, compact, {"role": "user", "content": "u2"}],
+        {"role": "assistant", "content": "a2"},
+        tools=None,
+        model="policy",
+        call=CallInfo(t_start=6.0, t_end=7.0, model="policy"),
+    )
+    assert t_after.matched == 2
+    assert reloaded.graph.nodes[t_after.input_leaf].parent == second.output

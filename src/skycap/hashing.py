@@ -18,6 +18,7 @@ Nothing is canonicalized across providers: one trajectory speaks one dialect.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -140,6 +141,99 @@ def _pick(mapping: Mapping[str, Any], fields: frozenset[str]) -> dict[str, Any]:
         if key in fields:
             picked[key] = value
     return picked
+
+
+#: Assistant reasoning field names emitted by OpenAI-compatible servers and replayed by clients.
+REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text")
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate JSON object key")
+        out[key] = value
+    return out
+
+
+def normalize_json_arguments(raw: str) -> str | None:
+    """Order-preserving comparison key for a strict JSON object argument string, or ``None``.
+
+    Used only during replay-miss fallback matching, never for primary hashes or stored
+    messages. Preserves key order (matching Python ``json.loads`` in chat templates),
+    keeps integer precision intact, rejects duplicate keys and non-standard constants
+    (``NaN``/``Infinity``), restricts normalization to top-level JSON objects, and emits
+    pure ASCII (``ensure_ascii=True``) so lone UTF-16 surrogates never break ``orjson``.
+    """
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = json.loads(
+            raw,
+            object_pairs_hook=_strict_object_pairs,
+            parse_constant=_reject_json_constant,
+        )
+        if not isinstance(value, dict):
+            return None
+        return json.dumps(value, sort_keys=False, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def normalize_tool_call(call: Any) -> Any:
+    """Copy-on-write JSON argument normalization for nested ``function.arguments`` and flat ``arguments``."""
+    if not isinstance(call, Mapping):
+        return call
+    out: dict[str, Any] | None = None
+    function = call.get("function")
+    if isinstance(function, Mapping) and isinstance(function.get("arguments"), str):
+        normalized = normalize_json_arguments(function["arguments"])
+        if normalized is not None and normalized != function["arguments"]:
+            out = dict(call)
+            out["function"] = {**function, "arguments": normalized}
+    if isinstance(call.get("arguments"), str):
+        normalized = normalize_json_arguments(call["arguments"])
+        if normalized is not None and normalized != call["arguments"]:
+            if out is None:
+                out = dict(call)
+            out["arguments"] = normalized
+    return out if out is not None else call
+
+
+def collapse_reasoning_aliases(fields: dict[str, Any]) -> None:
+    """Collapse empty or non-conflicting assistant reasoning field names onto ``reasoning_content`` in place.
+
+    Leaves non-empty whitespace (e.g. ``"\\n"``), non-string values, and conflicting twin
+    fields untouched so distinct payloads never collide.
+    """
+    for name in REASONING_FIELDS:
+        if fields.get(name) == "":
+            fields.pop(name, None)
+    present = [name for name in REASONING_FIELDS if name in fields]
+    if not present:
+        return
+    values = [fields[name] for name in present]
+    if all(isinstance(value, str) for value in values) and len(set(values)) == 1:
+        text = values[0]
+        for name in present:
+            fields.pop(name, None)
+        fields["reasoning_content"] = text
+
+
+def text_fallback_digest(message: Mapping[str, Any], *, match_json_arguments: bool = True) -> str:
+    """Comparison digest for text-mode replay-miss fallback without mutating ``message``."""
+    fields = canonical_message(message)
+    if fields.get("role") == "assistant":
+        collapse_reasoning_aliases(fields)
+        if fields.get("content") == "" and ("tool_calls" in fields or any(name in fields for name in REASONING_FIELDS)):
+            fields.pop("content", None)
+    if match_json_arguments and isinstance(fields.get("tool_calls"), list):
+        fields["tool_calls"] = [normalize_tool_call(call) for call in fields["tool_calls"]]
+    return digest(fields)
 
 
 def sampling_key(sampling: Mapping[str, Any] | None) -> dict[str, Any]:

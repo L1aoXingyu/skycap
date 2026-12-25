@@ -377,3 +377,149 @@ async def test_finish_encodes_its_samples_off_the_event_loop(stack: Stack, monke
 
     assert sample["targets"] == [1]
     assert encoded_on and threading.current_thread() not in encoded_on
+
+
+def _assemble(deltas: list[dict], finish_reason: str = "stop") -> dict:
+    assembler = StreamAssembler()
+    for delta in deltas:
+        frame = {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+        assembler.feed(b"data: " + orjson.dumps(frame) + b"\n\n")
+    end = {"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}
+    assembler.feed(b"data: " + orjson.dumps(end) + b"\n\n")
+    assembler.feed(b"data: [DONE]\n\n")
+    return assembler.reply().message
+
+
+@pytest.mark.parametrize(
+    "deltas, finish_reason, expected",
+    [
+        # Empty init chunk followed by `reasoning` keeps the `reasoning` key name.
+        (
+            [{"role": "assistant"}, {"reasoning": ""}, {"reasoning": "think"}, {"content": "ok"}],
+            "stop",
+            {"role": "assistant", "content": "ok", "reasoning": "think"},
+        ),
+        # Null `reasoning_content` alongside streamed `reasoning` keeps `reasoning`.
+        (
+            [{"role": "assistant", "reasoning_content": None, "reasoning": "think"}, {"content": "ok"}],
+            "stop",
+            {"role": "assistant", "content": "ok", "reasoning": "think"},
+        ),
+        # Mirrored twin fields keep both field names (matching non-streamed parse_response).
+        (
+            [
+                {"role": "assistant"},
+                {"reasoning": "th", "reasoning_content": "th"},
+                {"reasoning": "ink", "reasoning_content": "ink"},
+                {"content": "ok"},
+            ],
+            "stop",
+            {"role": "assistant", "content": "ok", "reasoning_content": "think", "reasoning": "think"},
+        ),
+        # Independent reasoning fields do not cross-contaminate.
+        (
+            [{"role": "assistant", "reasoning_content": "A", "reasoning": "B"}, {"reasoning": "C"}],
+            "stop",
+            {"role": "assistant", "content": None, "reasoning_content": "A", "reasoning": "BC"},
+        ),
+        # `reasoning_text` field name is preserved.
+        (
+            [{"role": "assistant", "reasoning_text": "step"}, {"content": "ok"}],
+            "stop",
+            {"role": "assistant", "content": "ok", "reasoning_text": "step"},
+        ),
+        # Empty reasoning init chunk without text does not emit spurious empty reasoning field.
+        (
+            [{"role": "assistant", "reasoning": ""}, {"content": "ok"}],
+            "stop",
+            {"role": "assistant", "content": "ok"},
+        ),
+        # vLLM chunk-0 `content: ""` on a tool-call turn normalizes to `content: None` (matching non-streamed).
+        (
+            [
+                {"role": "assistant", "content": ""},
+                {
+                    "tool_calls": [
+                        {"index": 0, "id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+            ],
+            "tool_calls",
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}],
+            },
+        ),
+        # vLLM chunk-0 `content: ""` on a reasoning-only turn normalizes to `content: None`.
+        (
+            [{"role": "assistant", "content": ""}, {"reasoning": "plan"}],
+            "stop",
+            {"role": "assistant", "content": None, "reasoning": "plan"},
+        ),
+        # Pure empty text reply (no tool calls or reasoning) preserves `content: ""`.
+        (
+            [{"role": "assistant", "content": ""}],
+            "stop",
+            {"role": "assistant", "content": ""},
+        ),
+    ],
+)
+def test_stream_assembler_preserves_reasoning_fields_and_tool_empty_content(
+    deltas: list[dict], finish_reason: str, expected: dict
+) -> None:
+    assert _assemble(deltas, finish_reason) == expected
+
+
+async def test_text_mode_end_to_end_matches_compact_tool_replay_and_records_capture_option() -> None:
+    upstream = TestServer(MockOpenAI().app())
+    await upstream.start_server()
+    try:
+        for enabled, expected_paths in ((True, 1), (False, 2)):
+            backend = TextBackend(
+                str(upstream.make_url("/v1")), api_key="upstream-secret", match_json_arguments=enabled
+            )
+            capture = TestServer(CaptureServer(backend).app())
+            await capture.start_server()
+            try:
+                async with aiohttp.ClientSession() as http:
+                    async with http.post(capture.make_url("/trajectories"), json={}) as response:
+                        created = await response.json()
+                    llm = client(created["base_url"])
+                    stream = await llm.chat.completions.create(
+                        model=MODEL,
+                        messages=[user("search")],
+                        stream=True,
+                        extra_body={"mock": {"tool_call": "search"}},
+                    )
+                    async for _ in stream:
+                        pass
+                    # Replay with compact JSON arguments (`{"q":"x"}` vs upstream's `{"q": "x"}`).
+                    compact_reply = {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "search", "arguments": '{"q":"x"}'},
+                            }
+                        ],
+                    }
+                    tool_result = {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+                    await llm.chat.completions.create(
+                        model=MODEL, messages=[user("search"), compact_reply, tool_result]
+                    )
+                    async with http.get(capture.make_url(f"/trajectories/{created['id']}")) as response:
+                        document = await response.json()
+                    async with http.post(
+                        capture.make_url(f"/trajectories/{created['id']}/finish"), json={}
+                    ) as response:
+                        finished = await response.json()
+
+                assert document["capture"] == {"mode": "text", "match_json_arguments": enabled}
+                assert document["nodes"][1]["message"]["tool_calls"][0]["function"]["arguments"] == '{"q": "x"}'
+                assert len(finished["samples"]) == expected_paths
+            finally:
+                await capture.close()
+    finally:
+        await upstream.close()
